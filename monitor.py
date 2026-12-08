@@ -1,8 +1,21 @@
 """Local live PCM monitor using revisioned gain rules and revisioned archives.
 
 Live protocol (unchanged):
-  S            -> S + JSON status
+  S            -> S + JSON status (includes "processor": name, "builtin"
+                  initially and after any processor fault)
   M<flag><PCM> -> M + >I revision + little-endian stereo frames
+
+Online processor selection (enabled with --processor-dir DIR):
+  U<name>      select DIR/<name>.sock ([a-z0-9]{1,16}); Ubuiltin returns to
+               the builtin mixer.  Replies: U<name>, !state (disabled),
+               !name (illegal), !busy (another selection running),
+               !processor (readiness probe failed; selection unchanged).
+  Processor wire: J -> J probe; M<gen:>I<gain:B><input PCM> -> legacy
+               M<gen:>I<stereo PCM>.  Per-block 500 ms deadline, hangup or
+               malformed reply falls back to builtin with the block's frozen
+               config; the current processor then stays downgraded until a
+               successful U.  Monitor connections pipeline M requests and
+               receive replies in submission order.
 
 Archive import (all new integers are big-endian unsigned 32-bit):
   B<frames>            start one global, per-connection import; reply B
@@ -30,13 +43,16 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import socketserver
 import struct
 import tempfile
 import threading
+import time
 import zlib
 from threading import BoundedSemaphore
 
+import processor
 import replay
 
 MAX_FRAMES = 256
@@ -426,7 +442,7 @@ class Monitor(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, profile, replay_dir=None):
+    def __init__(self, profile, replay_dir=None, processor_dir=None):
         self.profile = profile
         self.active = (0, 100, 'initializing')
         self.slots = BoundedSemaphore(16)
@@ -440,10 +456,12 @@ class Monitor(socketserver.ThreadingTCPServer):
         self.import_seq = 0
         self.replay_dir = replay_dir
         self.replay_service = replay.ReplayService(replay_dir) if replay_dir else None
+        self.processors = processor.ProcessorManager(processor_dir)
         super().__init__(('127.0.0.1', 0), Listener)
 
     def server_close(self):
         try:
+            self.processors.close()
             if self.replay_service is not None:
                 self.replay_service.close()
             shutil.rmtree(self.spool, ignore_errors=True)
@@ -615,6 +633,93 @@ class Monitor(socketserver.ThreadingTCPServer):
         return service.open(handler, start, count)
 
 
+class Job:
+    """One accepted TCP request with its fixed config and processor selection."""
+
+    __slots__ = ('seq', 'request', 'accepted_at', 'revision',
+                 'percent', 'outcome', 'selection')
+
+    def __init__(self, seq, request, accepted_at, revision, percent,
+                 outcome, selection):
+        self.seq = seq
+        self.request = request
+        self.accepted_at = accepted_at
+        self.revision = revision
+        self.percent = percent
+        self.outcome = outcome
+        self.selection = selection
+
+
+class OrderedReplyWriter:
+    """Serialize replies onto one TCP socket in submission (sequence) order.
+
+    Request jobs may finish out of order (pipelined M blocks waiting on
+    processors); a single writer thread emits each reply only after every
+    earlier sequence has been written, so TCP reply order equals submission
+    order and each request is written exactly once.
+    """
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+        self.cond = threading.Condition()
+        self.next_seq = 0
+        self.expected = 0
+        self.finished = False
+        self.pending = {}
+        self.unwritten = 0
+        self.thread = threading.Thread(
+            target=self._run, name='tcp-reply-writer', daemon=True)
+        self.thread.start()
+
+    def mark_dispatched(self):
+        with self.cond:
+            self.unwritten += 1
+
+    def submit(self, seq, body):
+        with self.cond:
+            self.pending[seq] = body
+            self.cond.notify_all()
+
+    def busy(self):
+        with self.cond:
+            return self.unwritten > 0
+
+    def close(self, expected):
+        with self.cond:
+            self.expected = expected
+            self.finished = True
+            self.cond.notify_all()
+        # Every job is bounded (processor waits have a 500 ms deadline;
+        # archive/replay work is bounded by protocol limits), so draining
+        # here lets the handler finish only after all replies are emitted.
+        self.thread.join(timeout=30)
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while self.next_seq not in self.pending:
+                    if self.finished and self.next_seq >= self.expected:
+                        return
+                    self.cond.wait(timeout=1.0)
+                body = self.pending.pop(self.next_seq)
+                self.next_seq += 1
+            try:
+                self.wfile.write(packet(body))
+            except OSError:
+                # The TCP peer is gone; stop emitting.  Job threads still
+                # finish their (bounded) processing and discard their result.
+                with self.cond:
+                    self.unwritten = 0
+                return
+            with self.cond:
+                self.unwritten -= 1
+
+
+def is_m_request(request):
+    return (len(request) >= 2 and request[0:1] == b'M'
+            and request[1] in (0, 1))
+
+
 class Listener(socketserver.StreamRequestHandler):
     timeout = 3
 
@@ -625,38 +730,73 @@ class Listener(socketserver.StreamRequestHandler):
             self.server.connection_closed(self)
 
     def serve_connection(self):
-        while True:
-            try:
-                request = receive(self.rfile)
-            except (OSError, ValueError):
-                return
-            if request is None:
-                return
-            revision, percent, outcome = self.server.active
-            try:
-                result = self.dispatch(request, revision, percent, outcome)
-            except Exception:
-                # A malformed/unexpected request must never kill the thread
-                # loop; report a generic failure and keep the connection.
-                if request[:1] in (b'B', b'D', b'F'):
-                    result = b'!archive'
+        writer = OrderedReplyWriter(self.wfile)
+        count = 0
+        try:
+            while True:
+                try:
+                    request = receive(self.rfile)
+                except socket.timeout:
+                    # The 3 s idle policy still applies, but a connection with
+                    # pipelined work in flight must not be torn down while
+                    # its replies are pending.
+                    if writer.busy():
+                        continue
+                    raise
+                except (OSError, ValueError):
+                    return
+                if request is None:
+                    return
+                # Acceptance point: freeze the active config generation and
+                # the processor selection for this complete request.
+                revision, percent, outcome = self.server.active
+                selection = self.server.processors.current_token()
+                job = Job(count, request, time.monotonic(), revision,
+                          percent, outcome, selection)
+                writer.mark_dispatched()
+                count += 1
+                if is_m_request(request):
+                    # Mixing may wait on an external processor; run it on its
+                    # own thread so later pipelined blocks are still accepted.
+                    thread = threading.Thread(
+                        target=self._run_m_job, args=(writer, job),
+                        name=f'tcp-m-{count}', daemon=True)
+                    thread.start()
                 else:
-                    result = b'!error'
-            try:
-                self.wfile.write(packet(result))
-            except OSError:
-                return
+                    # Control/stateful messages keep the historic per-connection
+                    # sequential semantics (import chunk ordering, etc.).
+                    body = self._safe_process(job)
+                    writer.submit(job.seq, body)
+        except (OSError, ValueError):
+            pass
+        finally:
+            writer.close(count)
 
-    def dispatch(self, request, revision, percent, outcome):
+    def _safe_process(self, job):
+        try:
+            return self.process(job)
+        except Exception:
+            # A malformed/unexpected request must never kill the connection
+            # loop; report a generic failure and keep the connection.
+            if job.request[:1] in (b'B', b'D', b'F'):
+                return b'!archive'
+            return b'!error'
+
+    def _run_m_job(self, writer, job):
+        writer.submit(job.seq, self._safe_process(job))
+
+    def process(self, job):
+        request = job.request
+        revision, percent, outcome = job.revision, job.percent, job.outcome
         if request == b'S':
-            return b'S' + json.dumps({'pid': os.getpid(), 'revision': revision,
-                                      'reload': outcome}).encode()
-        if len(request) >= 2 and request[0:1] == b'M' and request[1] in (0, 1):
-            try:
-                return (b'M' + struct.pack('>I', revision)
-                        + mix(request[2:], percent if request[1] else 100))
-            except ValueError as exc:
-                return b'!' + str(exc).encode()
+            return b'S' + json.dumps(
+                {'pid': os.getpid(), 'revision': revision,
+                 'reload': outcome,
+                 'processor': self.server.processors.current_name()}).encode()
+        if is_m_request(request):
+            return self.handle_m(job)
+        if request[:1] == b'U':
+            return self.server.processors.select(request[1:])
         command = request[:1]
         if command == b'B':
             return self.handle_b(request)
@@ -675,6 +815,30 @@ class Listener(socketserver.StreamRequestHandler):
         if command == b'R':
             return self.handle_r(request)
         return b'!unknown monitor request'
+
+    def handle_m(self, job):
+        request = job.request
+        flag = request[1]
+        pcm = request[2:]
+        gain = job.percent if flag else 100
+        # Validate and prepare the builtin result up front: a client-side
+        # malformed block is a protocol error, never a processor fault.
+        try:
+            builtin_pcm = mix(pcm, gain)
+        except ValueError as exc:
+            return b'!' + str(exc).encode()
+        builtin_reply = (b'M' + struct.pack('>I', job.revision)
+                         + builtin_pcm)
+        if job.selection.name == 'builtin':
+            return builtin_reply
+        deadline = job.accepted_at + processor.BLOCK_TIMEOUT
+        processor_reply = self.server.processors.mix(
+            job.selection, job.revision, gain, pcm, deadline)
+        if processor_reply is not None:
+            # Validated legacy M body: its generation equals the frozen
+            # revision and its frame count matches the request.
+            return processor_reply
+        return builtin_reply
 
     def handle_r(self, request):
         if len(request) != 1:
@@ -704,8 +868,10 @@ def main():
     parser.add_argument('profile', type=Path)
     parser.add_argument('--replay-dir', type=Path,
                         help='enable durable live capture/replay in this directory')
+    parser.add_argument('--processor-dir', type=Path,
+                        help='directory holding <name>.sock external mix processors')
     args = parser.parse_args()
-    with Monitor(args.profile, args.replay_dir) as server:
+    with Monitor(args.profile, args.replay_dir, args.processor_dir) as server:
         signal.signal(signal.SIGHUP, lambda *_: server.reload())
 
         def _terminate(_signum, _frame):

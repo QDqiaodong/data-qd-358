@@ -8,6 +8,26 @@ All messages use a big-endian 32-bit body length. `S` returns `S` followed by UT
 
 Use Python 3.11 on POSIX. The demo and tests launch an actual service and use synthetic PCM from `session.py`. No packages need to be installed.
 
+## Online external processor switching
+
+Start the service with `--processor-dir DIR` to let the operator choose an external mixer. Every ready processor serves a Unix stream socket at `DIR/<name>.sock`; `name` is 1–16 lowercase letters or digits. The directory is a local controlled directory and the processor interface is not exposed to the network. Without the option the original `S`/`M` service is unchanged and every `U<name>` replies `!state`; `S` still includes `"processor": "builtin"`.
+
+The TCP control message is `U<name>` (same length prefix and 2048-byte cap):
+
+- Illegal name (including `U` alone, uppercase, separators or an overlong name) replies `!name`.
+- A second selection while one is still probing replies `!busy`; selections are serialized service-wide.
+- The candidate must answer the readiness probe `J` with `J` within 500 ms. On connect/probe/reply failure the service replies `!processor` and keeps the current selection.
+- Success replies `U<name>` and only blocks accepted afterwards are routed to the new selection. `Ubuiltin` is the reserved way to return to the builtin mixer; the initial selection is `builtin`. Re-selecting the current name succeeds immediately.
+- After a successful switch `S`'s JSON has `processor` equal to the name (or `builtin` after a fault downgrade). All other TCP message formats are unchanged.
+
+The processor uses the same framing. The probe is `J` → `J`. A mix request body is `M`, a big-endian u32 configuration generation (the frozen profile revision of the block), one byte of effective gain (the block's frozen background percentage when its speech flag is set, otherwise 100), and the original `M` input PCM (the three little-endian int16 samples per frame, without the flag). The processor replies with the legacy TCP `M` body: `M`, the same u32 generation, then little-endian stereo frames whose count matches the request. The service validates the magic, generation and exact frame count; anything else is a malformed reply.
+
+Each complete `M` fixes its processor selection and `(revision, gain)` at acceptance; `SIGHUP` only affects blocks accepted afterwards, and a block accepted under the old processor stays bound to that processor even after a switch. The service keeps at most two Unix connections to each processor and pipelines requests on them; within one connection requests and replies are matched in submission (FIFO) order. Monitor TCP connections may pipeline `M` too: later blocks are accepted and sent while an earlier block waits, and TCP replies are emitted in submission order, each request exactly once.
+
+A block is answered by the processor only if its complete reply arrives within 500 ms of the service receiving the complete TCP `M`; processor hangup, a framing/protocol error or the deadline makes the service fill that block with the builtin mixer using the block's fixed configuration. When the *current* processor faults this way, subsequent blocks use `builtin` until a later `U` succeeds. Every selection publishes an immutable epoch token captured by each block; a fault or late reply from an older epoch/processor can never downgrade or overwrite a newer successful selection, and late processor answers for an already-filled block are discarded by the FIFO matcher. After a switch or a failure the old processor's idle connections are released within one second; connections still carrying accepted blocks count toward the two-connection cap and drain or fail with their blocks. Processors may reconnect (the service lazily opens new sockets to the same path).
+
+`test_processor.py` drives the real service with an independent scripted Unix processor and raw pipelining TCP clients, including the mandated alpha-in-flight → beta switch → `SIGHUP` between two audio blocks → beta half-response hang → fallback sequence (three exact, ordered, once-only replies on one connection with concurrent `S`/`U`/builtin-`M` latency checks), the old-processor-late-failure case, the two-connection cap, reconnect and the four-connection/eight-block hung-processor load. `processor_demo.py DIR NAME [--mode mix|hold-first|half-first] [--transform offset] [--j-delay-ms N]` is a self-contained reference processor for manual acceptance.
+
 ## Revisioned archive import and clipped-frame query
 
 In addition to the live `S`/`M` protocol, the service accepts a compressed, speech-marked program archive on any connection. All new integers are big-endian unsigned 32-bit; the same four-byte length prefix and 2048-byte packet cap apply.
