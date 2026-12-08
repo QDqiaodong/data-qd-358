@@ -1,17 +1,51 @@
-"""Local live PCM monitor using revisioned gain rules."""
+"""Local live PCM monitor using revisioned gain rules and revisioned archives.
+
+Live protocol (unchanged):
+  S            -> S + JSON status
+  M<flag><PCM> -> M + >I revision + little-endian stereo frames
+
+Archive import (all new integers are big-endian unsigned 32-bit):
+  B<frames>            start one global, per-connection import; reply B
+  D<compressed bytes> append an arbitrary compressed chunk; reply D
+  F                    finish and publish the candidate; reply F + >I revision
+  Q<start>             query the published archive for the next clipped frame
+
+Archive data is a concatenation of 1..1024 gzip members.  The decompressed
+byte stream is 7 bytes per frame: one speech marker (0/1) followed by the
+three little-endian int16 samples used by M (left, right, voice).  Import
+validation and query mixing use the revision/gain frozen when B was accepted.
+Large archives are streamed to a private spool directory and indexed, so
+neither import nor Q keeps the program in resident memory.
+"""
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socketserver
 import struct
+import tempfile
+import threading
+import zlib
 from threading import BoundedSemaphore
 
 MAX_FRAMES = 256
 FRAME = struct.Struct('<hhh')  # left, right, mono voice
 STEREO = struct.Struct('<hh')
 MAX_PACKET = 2048
+
+ARCH_FRAME_SIZE = 1 + FRAME.size  # speech marker + three int16 samples
+ARCHIVE_MAX_FRAMES = 3_000_000
+MAX_COMPRESSED_TOTAL = 24 * 1024 * 1024
+MAX_MEMBER_COMPRESSED = 80 * 1024
+MAX_MEMBER_DECOMPRESSED = 65536
+MIN_MEMBER_DECOMPRESSED = 256
+MAX_MEMBERS = 1024
+QUERY_WINDOW = 8
+NO_HIT = 0xffffffff
+CLIP_LIMIT_HIGH = 32767
+CLIP_LIMIT_LOW = -32768
 
 
 def packet(content):
@@ -47,6 +81,338 @@ def mix(payload, percent):
     return result
 
 
+def frame_mix(left, right, voice, percent):
+    """Same rounding/clipping as mix() for one archive frame."""
+    return (clip(voice + left * percent // 100),
+            clip(voice + right * percent // 100))
+
+
+def frame_is_clipped(left, right, voice, percent):
+    """Pre-clip sums outside the int16 range; endpoints themselves are safe."""
+    left_sum = voice + left * percent // 100
+    right_sum = voice + right * percent // 100
+    return (left_sum > CLIP_LIMIT_HIGH or left_sum < CLIP_LIMIT_LOW
+            or right_sum > CLIP_LIMIT_HIGH or right_sum < CLIP_LIMIT_LOW)
+
+
+class ArchiveError(Exception):
+    """The candidate archive failed header/integrity/size/frame/marker checks."""
+
+
+class Archive:
+    """An immutable published archive backed by pcm.bin and clips.idx.
+
+    clips.idx is a sorted sequence of big-endian u32 clipped frame numbers.
+    File descriptors stay open for the lifetime of the object; Q uses
+    os.pread with exact small lengths so a query touches only O(log N)
+    index bytes and at most 17 PCM frames.
+    """
+
+    def __init__(self, directory, revision, percent, frames, clip_count):
+        self.directory = directory
+        self.revision = revision
+        self.percent = percent
+        self.frames = frames
+        self.clip_count = clip_count
+        self.pcm_fd = os.open(os.path.join(directory, 'pcm.bin'), os.O_RDONLY)
+        self.idx_fd = os.open(os.path.join(directory, 'clips.idx'), os.O_RDONLY)
+        self.refs = 1
+
+    def destroy(self):
+        for fd in (self.pcm_fd, self.idx_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def first_clip(self, start):
+        lo, hi = 0, self.clip_count
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            raw = os.pread(self.idx_fd, 4, mid * 4)
+            if len(raw) != 4:
+                raise ArchiveError('truncated clip index')
+            hit, = struct.unpack('>I', raw)
+            if hit < start:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo >= self.clip_count:
+            return None
+        raw = os.pread(self.idx_fd, 4, lo * 4)
+        if len(raw) != 4:
+            raise ArchiveError('truncated clip index')
+        hit, = struct.unpack('>I', raw)
+        return hit if hit >= start else None
+
+    def segment(self, hit):
+        start = max(0, hit - QUERY_WINDOW)
+        end = min(self.frames, hit + QUERY_WINDOW + 1)
+        count = end - start
+        raw = os.pread(self.pcm_fd, count * ARCH_FRAME_SIZE,
+                       start * ARCH_FRAME_SIZE)
+        if len(raw) != count * ARCH_FRAME_SIZE:
+            raise ArchiveError('truncated archive PCM')
+        samples = bytearray(count * STEREO.size)
+        for i in range(count):
+            base = i * ARCH_FRAME_SIZE
+            marker = raw[base]
+            left, right, voice = FRAME.unpack_from(raw, base + 1)
+            gain = self.percent if marker else 100
+            lout, rout = frame_mix(left, right, voice, gain)
+            STEREO.pack_into(samples, i * STEREO.size, lout, rout)
+        return start, bytes(samples)
+
+
+class CompressedReader:
+    """Sequential byte reader over the spooled compressed stream.
+
+    A small in-memory buffer holds read-ahead; ``pos`` is the logical cursor
+    in the concatenated gzip byte stream so member compressed sizes can be
+    measured exactly.  Unconsumed bytes after a deflate stream are pushed
+    back for the next member.
+    """
+
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY)
+        self.buf = b''
+        self.eof = False
+        self.pos = 0
+
+    def close(self):
+        os.close(self.fd)
+
+    def _refill(self):
+        chunk = os.read(self.fd, 8192)
+        if chunk:
+            self.buf += chunk
+        else:
+            self.eof = True
+
+    def read(self, n):
+        while len(self.buf) < n:
+            if self.eof:
+                raise ArchiveError('truncated gzip member')
+            self._refill()
+        data = self.buf[:n]
+        self.buf = self.buf[n:]
+        self.pos += n
+        return data
+
+    def read_magic(self):
+        if len(self.buf) >= 2:
+            data = self.buf[:2]
+            self.buf = self.buf[2:]
+            self.pos += 2
+            return data
+        while not self.eof:
+            self._refill()
+            if len(self.buf) >= 2:
+                data = self.buf[:2]
+                self.buf = self.buf[2:]
+                self.pos += 2
+                return data
+        if not self.buf:
+            return None
+        raise ArchiveError('incomplete gzip member header')
+
+    def take(self, max_n):
+        if not self.buf and not self.eof:
+            self._refill()
+        data = self.buf[:max_n]
+        self.buf = self.buf[len(data):]
+        self.pos += len(data)
+        return data
+
+    def unread(self, data):
+        if data:
+            self.buf = data + self.buf
+            self.pos -= len(data)
+
+
+def build_archive(comp_path, directory, total_frames, percent):
+    """Validate the spooled gzip stream and materialize pcm.bin + clips.idx.
+
+    Raises ArchiveError (or zlib/OS/struct errors treated as bad streams)
+    on any header, integrity, size, frame-count or marker failure.  All
+    working buffers are bounded; the decompressed program never resides in
+    memory as a whole.
+    """
+    pcm_path = os.path.join(directory, 'pcm.bin')
+    idx_path = os.path.join(directory, 'clips.idx')
+    reader = CompressedReader(comp_path)
+    pcm = open(pcm_path, 'wb', buffering=65536)
+    idx = open(idx_path, 'wb', buffering=65536)
+    leftover = b''
+    frames_done = 0
+    clip_count = 0
+    total_out = 0
+    member_count = 0
+    previous_member_out = None
+    try:
+        while True:
+            member_start = reader.pos
+            magic = reader.read_magic()
+            if magic is None:
+                break  # clean end of the concatenated member stream
+            if magic != b'\x1f\x8b':
+                raise ArchiveError('trailing garbage or bad gzip magic')
+            member_count += 1
+            if member_count > MAX_MEMBERS:
+                raise ArchiveError('too many gzip members')
+            if previous_member_out is not None and not (
+                    MIN_MEMBER_DECOMPRESSED <= previous_member_out
+                    <= MAX_MEMBER_DECOMPRESSED):
+                raise ArchiveError('non-final member decompressed size invalid')
+
+            header = bytearray(magic)
+            method = reader.read(1)
+            flags_byte = reader.read(1)
+            header += method + flags_byte
+            if method != b'\x08':
+                raise ArchiveError('unsupported gzip compression method')
+            flags = flags_byte[0]
+            if flags & 0xe0:
+                raise ArchiveError('reserved gzip header flag set')
+            header += reader.read(4)  # modification time
+            header += reader.read(2)  # XFL + OS
+
+            if flags & 0x04:  # FEXTRA
+                extra_len, = struct.unpack('<H', reader.read(2))
+                header += struct.pack('<H', extra_len)
+                header += reader.read(extra_len)
+            if flags & 0x08:  # FNAME
+                while True:
+                    byte = reader.read(1)
+                    header += byte
+                    if byte == b'\x00':
+                        break
+            if flags & 0x10:  # FCOMMENT
+                while True:
+                    byte = reader.read(1)
+                    header += byte
+                    if byte == b'\x00':
+                        break
+            if flags & 0x02:  # FHCRC
+                stored_crc16, = struct.unpack('<H', reader.read(2))
+                if (zlib.crc32(bytes(header)) & 0xffff) != stored_crc16:
+                    raise ArchiveError('gzip header CRC mismatch')
+
+            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)  # raw deflate
+            member_out = 0
+            member_crc = 0
+            while not decompressor.eof:
+                chunk = reader.take(4096)
+                if not chunk:
+                    raise ArchiveError('incomplete gzip deflate stream')
+                piece = chunk
+                while piece:
+                    out = decompressor.decompress(piece, 16384)
+                    if out:
+                        member_out += len(out)
+                        total_out += len(out)
+                        if member_out > MAX_MEMBER_DECOMPRESSED:
+                            raise ArchiveError('gzip member decompressed too large')
+                        member_crc = zlib.crc32(out, member_crc)
+                        pcm.write(out)
+
+                        data = leftover + out
+                        complete = len(data) // ARCH_FRAME_SIZE
+                        for frame_index in range(complete):
+                            base = frame_index * ARCH_FRAME_SIZE
+                            marker = data[base]
+                            if marker not in (0, 1):
+                                raise ArchiveError('invalid speech marker')
+                            left, right, voice = FRAME.unpack_from(data, base + 1)
+                            gain = percent if marker else 100
+                            if frame_is_clipped(left, right, voice, gain):
+                                idx.write(struct.pack('>I', frames_done))
+                                clip_count += 1
+                            frames_done += 1
+                        consumed = complete * ARCH_FRAME_SIZE
+                        leftover = data[consumed:]
+                    if decompressor.eof:
+                        break
+                    piece = decompressor.unconsumed_tail
+
+            tail = decompressor.unused_data
+            if len(tail) >= 8:
+                trailer = tail[:8]
+                reader.unread(tail[8:])
+            elif tail:
+                trailer = tail + reader.read(8 - len(tail))
+            else:
+                trailer = reader.read(8)
+            stored_crc, stored_size = struct.unpack('<II', trailer)
+            if (member_crc & 0xffffffff) != stored_crc:
+                raise ArchiveError('gzip CRC integrity check failed')
+            if (member_out & 0xffffffff) != stored_size:
+                raise ArchiveError('gzip ISIZE check failed')
+
+            member_compressed = reader.pos - member_start
+            if member_compressed > MAX_MEMBER_COMPRESSED:
+                raise ArchiveError('gzip member compressed size too large')
+            previous_member_out = member_out
+
+        if member_count == 0:
+            raise ArchiveError('archive contains no gzip member')
+        if leftover:
+            raise ArchiveError('truncated final PCM frame')
+        if frames_done != total_frames:
+            raise ArchiveError('declared total frame count mismatch')
+        if total_out != total_frames * ARCH_FRAME_SIZE:
+            raise ArchiveError('archive decompressed size mismatch')
+        if not (1 <= previous_member_out <= MAX_MEMBER_DECOMPRESSED):
+            raise ArchiveError('final gzip member size invalid')
+
+        pcm.flush()
+        idx.flush()
+        pcm.close()
+        idx.close()
+        reader.close()
+        # Revision/gain are attached by the server from the B-time snapshot.
+        return Archive(directory, 0, 0, total_frames, clip_count)
+    except BaseException:
+        for handle in (pcm, idx):
+            try:
+                handle.close()
+            except OSError:
+                pass
+        try:
+            reader.close()
+        except OSError:
+            pass
+        raise
+
+
+class ImportSession:
+    """A single unfinished import bound to one connection handler."""
+
+    def __init__(self, owner, revision, percent, frames, directory, comp_path):
+        self.owner = owner
+        self.revision = revision
+        self.percent = percent
+        self.frames = frames
+        self.directory = directory
+        self.comp_path = comp_path
+        self.comp_file = open(comp_path, 'wb', buffering=8192)
+        self.comp_bytes = 0
+
+    def write(self, data):
+        self.comp_file.write(data)
+        self.comp_bytes += len(data)
+
+    def close_comp(self):
+        if self.comp_file is not None:
+            self.comp_file.close()
+            self.comp_file = None
+
+    def discard(self):
+        self.close_comp()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
 class Monitor(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -58,7 +424,18 @@ class Monitor(socketserver.ThreadingTCPServer):
         self.reload()
         if self.active[2] != 'accepted':
             raise ValueError(self.active[2])
+        self.state_lock = threading.Lock()
+        self.active_import = None
+        self.archive = None
+        self.spool = tempfile.mkdtemp(prefix='monitor-archive-')
+        self.import_seq = 0
         super().__init__(('127.0.0.1', 0), Listener)
+
+    def server_close(self):
+        try:
+            shutil.rmtree(self.spool, ignore_errors=True)
+        finally:
+            super().server_close()
 
     def reload(self):
         try:
@@ -96,11 +473,106 @@ class Monitor(socketserver.ThreadingTCPServer):
         finally:
             self.slots.release()
 
+    # ---- archive state machine ---------------------------------------
+
+    def begin_import(self, handler, frames):
+        with self.state_lock:
+            if self.active_import is not None:
+                return b'!busy'
+            revision, percent, _outcome = self.active
+            self.import_seq += 1
+            directory = os.path.join(
+                self.spool, f'cand-{os.getpid()}-{self.import_seq}')
+            os.mkdir(directory)
+            comp_path = os.path.join(directory, 'compressed.gz')
+            self.active_import = ImportSession(
+                handler, revision, percent, frames, directory, comp_path)
+            return b'B'
+
+    def handle_import_data(self, handler, data):
+        with self.state_lock:
+            imp = self.active_import
+            if imp is None or imp.owner is not handler:
+                return b'!state'
+            if not data or imp.comp_bytes + len(data) > MAX_COMPRESSED_TOTAL:
+                self.active_import = None
+                imp.discard()
+                return b'!archive'
+            imp.write(data)
+            return b'D'
+
+    def finish_import(self, handler, well_formed):
+        with self.state_lock:
+            imp = self.active_import
+            if imp is None or imp.owner is not handler:
+                return b'!state'
+            self.active_import = None
+        if not well_formed:
+            imp.discard()
+            return b'!archive'
+        imp.close_comp()
+        try:
+            arc = build_archive(imp.comp_path, imp.directory,
+                                imp.frames, imp.percent)
+        except (ArchiveError, OSError, zlib.error, ValueError, struct.error):
+            imp.discard()
+            return b'!archive'
+        arc.revision = imp.revision
+        arc.percent = imp.percent
+        try:
+            os.remove(imp.comp_path)
+        except OSError:
+            pass
+        with self.state_lock:
+            old = self.archive
+            self.archive = arc
+            if old is not None:
+                old.refs -= 1
+                if old.refs == 0:
+                    old.destroy()
+        return b'F' + struct.pack('>I', arc.revision)
+
+    def connection_closed(self, handler):
+        with self.state_lock:
+            imp = self.active_import
+            if imp is not None and imp.owner is handler:
+                self.active_import = None
+                imp.discard()
+
+    def query_archive(self, start):
+        with self.state_lock:
+            arc = self.archive
+            if arc is None:
+                return b'!empty'
+            arc.refs += 1
+        try:
+            if start > arc.frames:
+                return b'!range'
+            hit = arc.first_clip(start)
+            if hit is None:
+                return (b'Q' + struct.pack('>I', arc.revision)
+                        + struct.pack('>I', NO_HIT))
+            segment_start, samples = arc.segment(hit)
+            return (b'Q' + struct.pack('>I', arc.revision)
+                    + struct.pack('>I', hit)
+                    + struct.pack('>I', segment_start) + samples)
+        finally:
+            with self.state_lock:
+                arc.refs -= 1
+                if arc.refs == 0:
+                    arc.destroy()
+
 
 class Listener(socketserver.StreamRequestHandler):
     timeout = 3
 
     def handle(self):
+        try:
+            self.serve_connection()
+        finally:
+            self.server.connection_closed(self)
+
+    def serve_connection(self):
         while True:
             try:
                 request = receive(self.rfile)
@@ -109,20 +581,54 @@ class Listener(socketserver.StreamRequestHandler):
             if request is None:
                 return
             revision, percent, outcome = self.server.active
-            if request == b'S':
-                result = b'S' + json.dumps({'pid': os.getpid(), 'revision': revision,
-                                             'reload': outcome}).encode()
-            elif len(request) >= 2 and request[0:1] == b'M' and request[1] in (0, 1):
-                try:
-                    result = b'M' + struct.pack('>I', revision) + mix(request[2:], percent if request[1] else 100)
-                except ValueError as exc:
-                    result = b'!' + str(exc).encode()
-            else:
-                result = b'!unknown monitor request'
+            try:
+                result = self.dispatch(request, revision, percent, outcome)
+            except Exception:
+                # A malformed/unexpected request must never kill the thread
+                # loop; report a generic failure and keep the connection.
+                if request[:1] in (b'B', b'D', b'F'):
+                    result = b'!archive'
+                else:
+                    result = b'!error'
             try:
                 self.wfile.write(packet(result))
             except OSError:
                 return
+
+    def dispatch(self, request, revision, percent, outcome):
+        if request == b'S':
+            return b'S' + json.dumps({'pid': os.getpid(), 'revision': revision,
+                                      'reload': outcome}).encode()
+        if len(request) >= 2 and request[0:1] == b'M' and request[1] in (0, 1):
+            try:
+                return (b'M' + struct.pack('>I', revision)
+                        + mix(request[2:], percent if request[1] else 100))
+            except ValueError as exc:
+                return b'!' + str(exc).encode()
+        command = request[:1]
+        if command == b'B':
+            return self.handle_b(request)
+        if command == b'D':
+            return self.server.handle_import_data(self, request[1:])
+        if command == b'F':
+            return self.server.finish_import(self, request == b'F')
+        if command == b'Q':
+            return self.handle_q(request)
+        return b'!unknown monitor request'
+
+    def handle_b(self, request):
+        if len(request) != 5:
+            return b'!archive'
+        frames, = struct.unpack('>I', request[1:5])
+        if not 1 <= frames <= ARCHIVE_MAX_FRAMES:
+            return b'!archive'
+        return self.server.begin_import(self, frames)
+
+    def handle_q(self, request):
+        if len(request) != 5:
+            return b'!invalid query'
+        start, = struct.unpack('>I', request[1:5])
+        return self.server.query_archive(start)
 
 
 def main():
@@ -131,8 +637,15 @@ def main():
     args = parser.parse_args()
     with Monitor(args.profile) as server:
         signal.signal(signal.SIGHUP, lambda *_: server.reload())
+
+        def _terminate(_signum, _frame):
+            # shutdown() must run off the serve_forever thread; the handler
+            # only wakes the loop so the context manager can spool-clean.
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _terminate)
         print(server.server_address[1], flush=True)
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.1)
 
 
 if __name__ == '__main__':
