@@ -10,6 +10,13 @@ Archive import (all new integers are big-endian unsigned 32-bit):
   F                    finish and publish the candidate; reply F + >I revision
   Q<start>             query the published archive for the next clipped frame
 
+Live capture/replay (enabled by --replay-dir DIR, all integers >I):
+  W<block><flag><PCM>  record one 256-frame input block; reply W + >I revision
+  K<watermark>         commit blocks older than the watermark; reply K + >I
+  H<start><count>      open the service-wide replay cursor from a sealed block
+  R                    read the next sealed block; reply R + block, revision,
+                       one-byte present marker, then 256 little-endian <hh> frames
+
 Archive data is a concatenation of 1..1024 gzip members.  The decompressed
 byte stream is 7 bytes per frame: one speech marker (0/1) followed by the
 three little-endian int16 samples used by M (left, right, voice).  Import
@@ -29,6 +36,8 @@ import tempfile
 import threading
 import zlib
 from threading import BoundedSemaphore
+
+import replay
 
 MAX_FRAMES = 256
 FRAME = struct.Struct('<hhh')  # left, right, mono voice
@@ -417,7 +426,7 @@ class Monitor(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, profile):
+    def __init__(self, profile, replay_dir=None):
         self.profile = profile
         self.active = (0, 100, 'initializing')
         self.slots = BoundedSemaphore(16)
@@ -429,10 +438,14 @@ class Monitor(socketserver.ThreadingTCPServer):
         self.archive = None
         self.spool = tempfile.mkdtemp(prefix='monitor-archive-')
         self.import_seq = 0
+        self.replay_dir = replay_dir
+        self.replay_service = replay.ReplayService(replay_dir) if replay_dir else None
         super().__init__(('127.0.0.1', 0), Listener)
 
     def server_close(self):
         try:
+            if self.replay_service is not None:
+                self.replay_service.close()
             shutil.rmtree(self.spool, ignore_errors=True)
         finally:
             super().server_close()
@@ -538,6 +551,8 @@ class Monitor(socketserver.ThreadingTCPServer):
             if imp is not None and imp.owner is handler:
                 self.active_import = None
                 imp.discard()
+        if self.replay_service is not None:
+            self.replay_service.disconnect(handler)
 
     def query_archive(self, start):
         with self.state_lock:
@@ -561,6 +576,43 @@ class Monitor(socketserver.ThreadingTCPServer):
                 arc.refs -= 1
                 if arc.refs == 0:
                     arc.destroy()
+
+    # ---- live capture / replay ---------------------------------------
+
+    def handle_w(self, handler, request):
+        service = self.replay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 6 + replay.INPUT_SIZE:
+            return b'!invalid block'
+        block, = struct.unpack('>I', request[1:5])
+        flag = request[5]
+        if flag not in (0, 1):
+            return b'!invalid block'
+        revision, percent, outcome = self.active
+        if outcome != 'accepted':
+            # A rejected profile never becomes active, so this cannot happen
+            # once startup succeeded; be defensive rather than record garbage.
+            return b'!state'
+        return service.write(block, flag, request[6:], revision, percent)
+
+    def handle_k(self, handler, request):
+        service = self.replay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        watermark, = struct.unpack('>I', request[1:5])
+        return service.commit(watermark)
+
+    def handle_h(self, handler, request):
+        service = self.replay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 9:
+            return b'!range'
+        start, count = struct.unpack('>II', request[1:9])
+        return service.open(handler, start, count)
 
 
 class Listener(socketserver.StreamRequestHandler):
@@ -614,7 +666,23 @@ class Listener(socketserver.StreamRequestHandler):
             return self.server.finish_import(self, request == b'F')
         if command == b'Q':
             return self.handle_q(request)
+        if command == b'W':
+            return self.server.handle_w(self, request)
+        if command == b'K':
+            return self.server.handle_k(self, request)
+        if command == b'H':
+            return self.server.handle_h(self, request)
+        if command == b'R':
+            return self.handle_r(request)
         return b'!unknown monitor request'
+
+    def handle_r(self, request):
+        if len(request) != 1:
+            return b'!invalid replay request'
+        service = self.server.replay_service
+        if service is None:
+            return b'!state'
+        return service.read(self)
 
     def handle_b(self, request):
         if len(request) != 5:
@@ -634,8 +702,10 @@ class Listener(socketserver.StreamRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', type=Path)
+    parser.add_argument('--replay-dir', type=Path,
+                        help='enable durable live capture/replay in this directory')
     args = parser.parse_args()
-    with Monitor(args.profile) as server:
+    with Monitor(args.profile, args.replay_dir) as server:
         signal.signal(signal.SIGHUP, lambda *_: server.reload())
 
         def _terminate(_signum, _frame):

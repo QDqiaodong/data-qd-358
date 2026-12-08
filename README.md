@@ -26,12 +26,25 @@ Any connection may query the current published archive with `Q<start>` (zero-bas
 
 The import is streamed into a private spool directory (the 21 MiB maximum PCM and the clip index are never held as one resident buffer), and clip positions are stored as a sorted big-endian u32 index queried with bounded `pread` binary search. A `Q` touches only O(log frames) index bytes plus at most 119 PCM bytes, keeping the added `VmHWM` peak and per-query `/proc/<pid>/io` `rchar` far below the 10 MiB and 512 KiB budgets. `test_archive.py` covers the new protocol with the real service.
 
+## Durable live capture and sealed replay
+
+Start the service with `--replay-dir DIR` to record every captured live block in that directory and allow replay over the same loopback connections. Without the option the original `S`/`M` service is unchanged and `W`/`K`/`H`/`R` reply `!state`. Restarting with the same directory resumes the committed watermark and the acknowledged recordings; replay cursors themselves die with the process and are not persisted. All new integers are big-endian u32 and every block is exactly 256 frames with the same input PCM as `M`.
+
+- `W<block><speech><input PCM>` records one block using the revision and gain that were active when the request was accepted, and replies `W` plus that revision. The initial watermark is 0 and only blocks in `[watermark, watermark+2048)` are writable (the upper end is clipped at 2^32). A retry inside the window with byte-identical input returns the revision of the first accepted write; different input replies `!conflict`; a block outside the window replies `!range`. The reply is only sent after the record has been fsynced.
+- `K<watermark>` commits everything below the new watermark and replies `K` plus it. A step may move forward at most 128 blocks; repeating the current watermark also succeeds; moving backwards or beyond the limit replies `!range`. The new header is fsynced before replying. `W` and `K` decisions are serialized by outcome: a late `W` below a committed watermark is rejected, and a sealed block always replays the PCM of the write that won.
+- `H<start><count>` (count 1..512) opens the one service-wide replay cursor on the current connection. The start may lie in the last 2048 sealed blocks (`max(0, watermark-2048) .. watermark`) or exactly at the current watermark; the exclusive end must fit in u32. An illegal range replies `!range`, and a legal `H` while another replay is active replies `!busy`. Success is `H` plus the exclusive end.
+- `R` reads the next block of that range. An unsealed block replies `!pending` without moving the cursor, even if it already has a recording. A sealed block replies `R`, its block number, the recording revision and one marker byte: `1` with the recorded PCM (256 little-endian `<hh>` frames) when it was captured, or `0`, revision 0 and 256 frames of digital silence when the block was never recorded. At the exclusive end the reply is `!end` and the cursor is released; disconnecting also releases it; without a cursor on this connection the reply is `!state`.
+
+Acknowledged `W`/`K` state must survive a kill of the service process. A write interrupted before its reply is either wholly present or wholly absent after restart, and a recorded block never replays a half block or a revision other than the one it was accepted with. The capture directory holds one fixed 4317184-byte ring file (`capture.dat`) of 4096 block slots, each slot carrying the stored block number and a CRC; a slot is only reused by the block 4096 later, well outside the 2048-block replay retention window, and stale slots read as missing rather than as another block's audio. An active replay pins the sealed blocks of its range in memory as sealing advances, so the range stays readable after it leaves the retention window. With replay enabled, a single `W` or `K` adds at most a few hundred bytes to `/proc/<pid>/io` `wchar`, and no temporary or unlinked files are used. `test_replay.py` drives independent capture, sealing and replay connections against the real service, including kill/restart and all-or-nothing checks.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
 ```
 
 The demo keeps the original socket and PID, retains revision 1 after rejecting a bad profile, then changes the first stereo pair from `(2250, 1750)` to `(2500, 1500)` at revision 2.
+
+The replay tests launch the service with `--replay-dir` and kill/restart it against the same directory; run them with `python3 -B -m unittest -v` alongside the original live and archive tests.
 
 To inspect profile-file system calls in the existing local trace image, run this from the repository root.
 

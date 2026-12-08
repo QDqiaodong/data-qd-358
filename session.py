@@ -60,24 +60,40 @@ def reload_until(proc, client, condition):
     raise TimeoutError('monitor failed to report the expected reload')
 
 
+def launch(profile, replay_dir=None):
+    command = [sys.executable, '-B', str(Path(__file__).with_name('monitor.py')),
+               str(profile)]
+    if replay_dir is not None:
+        command += ['--replay-dir', str(replay_dir)]
+    return subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+
+
+def listen_port(proc):
+    if not select.select([proc.stdout], [], [], 3)[0]:
+        raise TimeoutError('monitor did not report a listen port')
+    return int(proc.stdout.readline())
+
+
+def stop(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
 @contextmanager
-def monitoring():
+def monitoring(replay=False):
     with TemporaryDirectory() as tmp:
         profile = Path(tmp) / 'monitor-profile.json'
         install(profile, 1, 25)
-        with subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('monitor.py')), str(profile)],
-                              stdout=subprocess.PIPE, text=True) as proc:
+        replay_dir = Path(tmp) / 'replay' if replay else None
+        with launch(profile, replay_dir) as proc:
             try:
-                if not select.select([proc.stdout], [], [], 3)[0]:
-                    raise TimeoutError('monitor did not report a listen port')
-                port = int(proc.stdout.readline())
+                port = listen_port(proc)
                 with socket.create_connection(('127.0.0.1', port), timeout=2) as conn:
                     with conn.makefile('rb') as reader:
                         yield proc, profile, Client(conn, reader), port
             finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
+                stop(proc)
