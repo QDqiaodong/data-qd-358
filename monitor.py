@@ -38,6 +38,7 @@ Large archives are streamed to a private spool directory and indexed, so
 neither import nor Q keeps the program in resident memory.
 """
 import argparse
+from bisect import bisect_right
 import json
 import os
 from pathlib import Path
@@ -408,6 +409,263 @@ def build_archive(comp_path, directory, total_frames, percent):
             reader.close()
         except OSError:
             pass
+        raise
+
+
+# ---- handover aircheck publishing --------------------------------------
+
+AIRCHECK_MAGIC = b'AC01'
+AIRCHECK_RECORD = ord('P')
+AIRCHECK_END = ord('E')
+AIRCHECK_PAYLOAD_LEN = 1028
+AIRCHECK_PCM_LEN = 1024
+AIRCHECK_MAX_RECORDS = 8192
+AIRCHECK_MAX_SEGMENTS = 64
+AIRCHECK_WAVE_HEADER = 44
+
+# Per-program-block source bits inside a compact bytearray:
+MAIN_EVIDENCE = 1
+BACKUP_EVIDENCE = 2
+CONFLICT_BIT = 4
+
+
+def _read_fully(stream, length):
+    """Read exactly *length* bytes from a forward-only, possibly short stream."""
+    parts = []
+    remaining = length
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        parts.append(chunk)
+        remaining -= len(chunk)
+    if len(parts) == 1:
+        return parts[0]
+    return b''.join(parts)
+
+
+def _is_u32(value):
+    return type(value) is int and 0 <= value <= 0xffffffff
+
+
+def _validate_alignment(alignment):
+    if not isinstance(alignment, (list, tuple)) or len(alignment) > AIRCHECK_MAX_SEGMENTS:
+        raise ValueError('alignment must be at most 64 approved segments')
+    segments = []
+    prev_backup = -1
+    prev_program = -1
+    for segment in alignment:
+        if not isinstance(segment, (list, tuple)) or len(segment) != 3:
+            raise ValueError('each alignment segment must be a 3-tuple')
+        backup_first, backup_last, program_first = segment
+        if not all(_is_u32(v) for v in segment):
+            raise ValueError('alignment numbers must fit in u32')
+        if backup_first > backup_last:
+            raise ValueError('backup segment range is empty or reversed')
+        if backup_first <= prev_backup:
+            raise ValueError('backup segments must be ordered and non-overlapping')
+        backup_span = backup_last - backup_first
+        program_last = program_first + backup_span
+        if program_last > 0xffffffff:
+            raise ValueError('mapped program block must fit in u32')
+        if program_first <= prev_program:
+            raise ValueError('program segments must be ordered and non-overlapping')
+        segments.append((backup_first, backup_last, program_first))
+        prev_backup = backup_last
+        prev_program = program_last
+    return segments
+
+
+def _parse_aircheck(stream, descending, record_cb):
+    """Parse one AC01 stream, calling record_cb(block, pcm) for CRC-valid records.
+
+    Returns True for a structurally valid stream and False for any header,
+    tag, length, ordering, truncation, record-count or trailing-byte fault.
+    CRC-bad records carry no PCM evidence but still participate in the order
+    and count checks, as later records remain admissible testimony.
+    """
+    try:
+        if _read_fully(stream, 4) != AIRCHECK_MAGIC:
+            return False
+        records = 0
+        last_local_block = None
+        while True:
+            tag = stream.read(1)
+            if not tag:
+                return False
+            tag = tag[0]
+            if tag == AIRCHECK_END:
+                trailing = stream.read(1)
+                return not trailing
+            if tag != AIRCHECK_RECORD:
+                return False
+            header = _read_fully(stream, 6)
+            if header is None:
+                return False
+            payload_len, local_block = struct.unpack('>HI', header)
+            if payload_len != AIRCHECK_PAYLOAD_LEN:
+                return False
+            body = _read_fully(stream, AIRCHECK_PCM_LEN + 4)
+            if body is None:
+                return False
+            pcm = body[:AIRCHECK_PCM_LEN]
+            stored_crc, = struct.unpack('>I', body[AIRCHECK_PCM_LEN:])
+            records += 1
+            if records > AIRCHECK_MAX_RECORDS:
+                return False
+            if last_local_block is not None:
+                if descending:
+                    if local_block >= last_local_block:
+                        return False
+                elif local_block <= last_local_block:
+                    return False
+            last_local_block = local_block
+            if zlib.crc32(struct.pack('>I', local_block) + pcm) & 0xffffffff == stored_crc:
+                record_cb(local_block, pcm)
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def publish_aircheck(main, backup, destination, scratch, first, count, alignment):
+    """Reconcile two recorder AC01 streams into one broadcast-ready WAVE.
+
+    The main recorder numbers blocks in strictly increasing local order and
+    its local numbers are already program block numbers; the backup recorder
+    runs strictly decreasing and only records inside approved *alignment*
+    segments can testify.  Evidence is spooled into one WAVE-sized staging
+    file in the destination directory (never into the destination itself),
+    so a rejected handover leaves any previously published WAVE byte-for-byte
+    untouched and at most ``count * 1024`` bytes of scratch exist at once.
+    """
+    if not _is_u32(first):
+        raise ValueError('first must be a u32 program block number')
+    if type(count) is not int or not 1 <= count <= AIRCHECK_MAX_RECORDS:
+        raise ValueError('count must be 1..8192')
+    last_block = first + count - 1
+    if last_block > 0xffffffff:
+        raise ValueError('final program block must fit in u32')
+    segments = _validate_alignment(alignment)
+    scratch_path = os.fspath(scratch)
+    destination_path = os.fspath(destination)
+    if not os.path.isdir(scratch_path) or not os.access(scratch_path, os.W_OK):
+        raise ValueError('scratch must be a writable directory')
+    parent = os.path.dirname(destination_path) or os.curdir
+    if not os.path.isdir(parent):
+        raise ValueError('destination directory does not exist')
+
+    data_size = count * AIRCHECK_PCM_LEN
+    total_size = AIRCHECK_WAVE_HEADER + data_size
+    fd, stage_path = tempfile.mkstemp(prefix='.aircheck-', suffix='.wav.tmp',
+                                      dir=parent)
+    # Preallocate the whole WAVE with ftruncate (no Python heap buffer); PCM
+    # evidence overwrites the zero-fill block by block.
+    os.ftruncate(fd, total_size)
+    # One byte per program block: source bits plus a conflict marker.
+    sources = bytearray(count)
+    segment_starts = [seg[0] for seg in segments]
+    try:
+        stage = os.fdopen(fd, 'w+b', buffering=0)
+        stage_replaced = False
+
+        def discard_stage():
+            stage.close()
+            try:
+                os.remove(stage_path)
+            except OSError:
+                pass
+
+        with stage:
+            def on_main(block, pcm):
+                if first <= block <= last_block:
+                    index = block - first
+                    sources[index] |= MAIN_EVIDENCE
+                    offset = AIRCHECK_WAVE_HEADER + index * AIRCHECK_PCM_LEN
+                    stage.seek(offset)
+                    stage.write(pcm)
+
+            main_ok = _parse_aircheck(main, False, on_main)
+
+            def on_backup(block, pcm):
+                pos = bisect_right(segment_starts, block) - 1
+                if pos < 0:
+                    return
+                backup_first, backup_last, program_first = segments[pos]
+                if not backup_first <= block <= backup_last:
+                    return
+                program_block = program_first + (block - backup_first)
+                if not first <= program_block <= last_block:
+                    return
+                index = program_block - first
+                offset = AIRCHECK_WAVE_HEADER + index * AIRCHECK_PCM_LEN
+                stage.seek(offset)
+                if sources[index] & MAIN_EVIDENCE:
+                    existing = os.pread(stage.fileno(), AIRCHECK_PCM_LEN, offset)
+                    if existing != pcm:
+                        sources[index] |= CONFLICT_BIT
+                        return
+                    # Identical testimony: a jointly verified block.
+                    sources[index] |= BACKUP_EVIDENCE
+                else:
+                    stage.write(pcm)
+                    sources[index] |= BACKUP_EVIDENCE
+
+            backup_ok = _parse_aircheck(backup, True, on_backup)
+
+            if not main_ok or not backup_ok:
+                result = ('stream', 'main') if not main_ok else ('stream', 'backup')
+                discard_stage()
+                return result
+
+            first_problem = None
+            previous_single = 0
+            backup_only = 0
+            for index in range(count):
+                source = sources[index]
+                if not (source & (MAIN_EVIDENCE | BACKUP_EVIDENCE)):
+                    first_problem = ('missing', first + index)
+                    break
+                if source & CONFLICT_BIT:
+                    first_problem = ('conflict', first + index)
+                    break
+                if source == MAIN_EVIDENCE:
+                    if previous_single == BACKUP_EVIDENCE:
+                        first_problem = ('splice', first + index)
+                        break
+                    previous_single = MAIN_EVIDENCE
+                elif source == BACKUP_EVIDENCE:
+                    backup_only += 1
+                    if previous_single == MAIN_EVIDENCE:
+                        first_problem = ('splice', first + index)
+                        break
+                    previous_single = BACKUP_EVIDENCE
+                else:
+                    # A jointly verified block resets the splice chain:
+                    # single-source regions separated by shared testimony
+                    # have a verifiable join on both sides.
+                    previous_single = 0
+            if first_problem is not None:
+                discard_stage()
+                return first_problem
+
+            header = struct.pack(
+                '<4sI4s4sIHHIIHH4sI',
+                b'RIFF', AIRCHECK_WAVE_HEADER - 8 + data_size, b'WAVE',
+                b'fmt ', 16, 1, 2, 48000, 48000 * 4, 4, 16,
+                b'data', data_size)
+            assert len(header) == AIRCHECK_WAVE_HEADER
+            stage.seek(0)
+            stage.write(header)
+            stage.flush()
+            os.fsync(stage.fileno())
+        os.replace(stage_path, destination_path)
+        stage_replaced = True
+        return ('ok', backup_only)
+    except BaseException:
+        if not stage_replaced:
+            try:
+                os.remove(stage_path)
+            except OSError:
+                pass
         raise
 
 
