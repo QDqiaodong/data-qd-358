@@ -342,6 +342,36 @@ class ProcessorManager:
 
     # ---- selection (TCP U) -------------------------------------------
 
+    def export_state(self):
+        """The selection name carried across an online service upgrade."""
+        with self.lock:
+            return self.current.name
+
+    def adopt(self, name):
+        """Re-establish a carried-over selection in a new process.
+
+        The selection name is preserved even if the readiness probe fails;
+        the first block then uses the builtin fallback and the usual fault
+        downgrade applies, exactly as after a processor failure.
+        """
+        if self.directory is None or name == 'builtin':
+            return
+        with self.lock:
+            self._epoch += 1
+            self.current = Selection(self._epoch, name)
+        try:
+            sock = self.probe(name)
+        except Exception:
+            return
+        pool = ProcessorPool(name, self.directory / f'{name}.sock')
+        pool.adopt(sock)
+        with self.lock:
+            stale = self.pools.pop(name, None)
+            self.pools[name] = pool
+        if stale is not None:
+            stale.close_all()
+
+
     def probe(self, name):
         """Connect and complete J/J within PROBE_TIMEOUT; return the socket."""
         path = self.directory / f'{name}.sock'

@@ -52,8 +52,11 @@ from bisect import bisect_right
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
+import subprocess
+import sys
 import socket
 import socketserver
 import struct
@@ -61,8 +64,15 @@ import tempfile
 import threading
 import time
 import zlib
+import re
 from threading import BoundedSemaphore
 
+_BASE = os.environ.get('MONITOR_BASE')
+if _BASE and os.path.isdir(_BASE):
+    # A candidate runs from its own deployed directory; the trusted runtime
+    # modules live beside the service that spawned it.
+    sys.path.insert(0, _BASE)
+import handover
 import processor
 import replay
 import delay
@@ -84,24 +94,111 @@ NO_HIT = 0xffffffff
 CLIP_LIMIT_HIGH = 32767
 CLIP_LIMIT_LOW = -32768
 
+UPGRADE_NAME_RE = re.compile(rb'^[a-z0-9]{1,16}$')
+UPGRADE_DECISION = 1.9      # Z must be decided within the mandated 2 seconds
+FREEZE_WAIT = 2.0           # how long a foreign request may take to settle
+DEPART_WAIT = 1.0           # old PID exit bound after a successful handover
+
 
 def packet(content):
     return struct.pack('>I', len(content)) + content
 
 
 def receive(stream):
-    prefix = stream.read(4)
-    if not prefix:
+    prefix = _exact(stream, 4)
+    if prefix is None:
         return None
-    if len(prefix) != 4:
-        raise ValueError('truncated packet prefix')
     length, = struct.unpack('>I', prefix)
     if not 1 <= length <= MAX_PACKET:
         raise ValueError('invalid packet length')
-    content = stream.read(length)
-    if len(content) != length:
+    content = _exact(stream, length)
+    if content is None:
         raise ValueError('truncated packet')
     return content
+
+
+def _exact(stream, size):
+    """Read exactly *size* bytes; a short read resumes rather than truncates."""
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
+class Frozen(Exception):
+    """The connection was frozen for an online service handover."""
+
+
+class RequestReader:
+    """Resumable request reader that stops cleanly for a handover.
+
+    Every byte read is recorded until one complete request has been
+    assembled; ``tail()`` is then empty (there is never read-ahead beyond
+    the request).  A partially received request stays in ``chunks`` across
+    idle timeouts and is published to the replacement, together with the
+    socket, so a paused upload resumes exactly where it stopped.  Reading
+    polls the freeze flag, so a handover stops a blocked reader promptly.
+    """
+
+    __slots__ = ('frozen', 'chunks', 'queue', 'idle')
+
+    def __init__(self, queue=b'', idle=3.0):
+        self.frozen = False
+        self.chunks = []
+        self.queue = bytearray(queue)
+        self.idle = idle
+
+    def freeze(self):
+        self.frozen = True
+
+    def tail(self):
+        return b''.join(self.chunks)
+
+    def _pull(self, sock, size):
+        if self.queue:
+            chunk = bytes(self.queue[:size])
+            del self.queue[:len(chunk)]
+            return chunk
+        deadline = time.monotonic() + self.idle
+        while True:
+            if self.frozen:
+                raise Frozen()
+            try:
+                chunk = sock.recv(size)
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise socket.timeout('idle connection')
+                continue
+            if not chunk:
+                return b''
+            return chunk
+
+    def read(self, sock):
+        data = bytearray()
+        while len(data) < 4:
+            chunk = self._pull(sock, 4 - len(data))
+            if not chunk:
+                if self.frozen:
+                    raise Frozen()
+                return None
+            self.chunks.append(chunk)
+            data.extend(chunk)
+        length, = struct.unpack('>I', bytes(data[:4]))
+        if not 1 <= length <= MAX_PACKET:
+            raise ValueError('invalid packet length')
+        while len(data) < 4 + length:
+            chunk = self._pull(sock, 4 + length - len(data))
+            if not chunk:
+                if self.frozen:
+                    raise Frozen()
+                return None
+            self.chunks.append(chunk)
+            data.extend(chunk)
+        self.chunks = []
+        return bytes(data[4:])
 
 
 def clip(value):
@@ -683,8 +780,10 @@ def publish_aircheck(main, backup, destination, scratch, first, count, alignment
 class ImportSession:
     """A single unfinished import bound to one connection handler."""
 
-    def __init__(self, owner, revision, percent, frames, directory, comp_path):
+    def __init__(self, owner, revision, percent, frames, directory, comp_path,
+                 owner_id=None):
         self.owner = owner
+        self.owner_id = owner_id
         self.revision = revision
         self.percent = percent
         self.frames = frames
@@ -712,7 +811,7 @@ class Monitor(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     def __init__(self, profile, replay_dir=None, processor_dir=None,
-                 delay_dir=None):
+                 delay_dir=None, upgrade_dir=None, wrap=None):
         self.profile = profile
         self.active = (0, 100, 'initializing')
         self.slots = BoundedSemaphore(16)
@@ -729,7 +828,49 @@ class Monitor(socketserver.ThreadingTCPServer):
         self.delay_dir = delay_dir
         self.delay_service = delay.DelayService(delay_dir) if delay_dir else None
         self.processors = processor.ProcessorManager(processor_dir)
-        super().__init__(('127.0.0.1', 0), Listener)
+        self.upgrade_dir = Path(upgrade_dir) if upgrade_dir is not None else None
+        self.upgrade_lock = threading.Lock()
+        self.accept_lock = threading.RLock()   # one handover decision at a time
+        # ---- handover bookkeeping -------------------------------------
+        self.departing = False
+        self.handlers = {}          # id(handler) -> handler, under state_lock
+        self.ids = {}               # id(handler) -> carried connection id
+        self.jobs = 0               # accepted requests not yet answered
+        self.jobs_lock = threading.Lock()
+        self.seeds = {}             # fileno -> (conn_id, tail) for inherited
+        self._handed_lock = threading.Lock()
+        self._handed_sockets = set()
+        self.import_owner = None    # carried import's owning connection id
+        self.replay_owner = None    # carried replay cursor owner, if any
+        self._departing_lock = threading.Lock()
+        self._departure_lock = threading.Lock()
+        self._departure_started = False
+        super().__init__((('127.0.0.1', 0) if wrap is None else
+                          wrap.getsockname()), Listener, bind_and_activate=False)
+        if wrap is None:
+            self.server_bind()
+            self.server_activate()
+        else:
+            self.socket.close()
+            self.socket = wrap
+            self.server_address = wrap.getsockname()
+
+    def shutdown_request(self, request):
+        """Close this process's descriptor without a TCP half-close.
+
+        A successful handover shares the connection's file description with
+        the replacement; both ``shutdown(SHUT_WR)`` and closing the last
+        descriptor would end the connection for that process.  A handed-over
+        socket is therefore simply abandoned (the process exits soon and the
+        replacement owns the live description).
+        """
+        with self._handed_lock:
+            if id(request) in self._handed_sockets:
+                return
+        try:
+            request.close()
+        except OSError:
+            pass
 
     def server_close(self):
         try:
@@ -773,9 +914,18 @@ class Monitor(socketserver.ThreadingTCPServer):
             raise
 
     def process_request_thread(self, request, address):
+        handler = None
         try:
-            super().process_request_thread(request, address)
+            if self.departing:
+                # New connections belong to the replacement.
+                self.shutdown_request(request)
+                return
+            handler = self.RequestHandlerClass(request, address, self)
         finally:
+            if handler is not None:
+                # The replacement may have started jobs on a handed-over
+                # socket; let those settle before this process exits.
+                handler.done.wait(2.0)
             self.slots.release()
 
     # ---- archive state machine ---------------------------------------
@@ -791,7 +941,8 @@ class Monitor(socketserver.ThreadingTCPServer):
             os.mkdir(directory)
             comp_path = os.path.join(directory, 'compressed.gz')
             self.active_import = ImportSession(
-                handler, revision, percent, frames, directory, comp_path)
+                handler, revision, percent, frames, directory, comp_path,
+                owner_id=self.ids.get(id(handler)))
             return b'B'
 
     def handle_import_data(self, handler, data):
@@ -837,6 +988,30 @@ class Monitor(socketserver.ThreadingTCPServer):
                     old.destroy()
         return b'F' + struct.pack('>I', arc.revision)
 
+    def register_handler(self, handler):
+        with self.state_lock:
+            self.handlers[id(handler)] = handler
+            self.ids[id(handler)] = handler.conn_id
+
+    def unregister_handler(self, handler):
+        with self.state_lock:
+            self.handlers.pop(id(handler), None)
+            self.ids.pop(id(handler), None)
+
+    def rebind_connection(self, handler, conn_id):
+        """Attach an inherited handler to the state it owned before."""
+        with self.state_lock:
+            if self.import_owner is not None and self.import_owner == conn_id:
+                imp = self.active_import
+                if imp is not None:
+                    imp.owner = handler
+                    self.import_owner = None
+            if (self.replay_owner is not None
+                    and self.replay_owner == conn_id
+                    and self.replay_service is not None):
+                if self.replay_service.rebind(handler):
+                    self.replay_owner = None
+
     def connection_closed(self, handler):
         with self.state_lock:
             imp = self.active_import
@@ -868,6 +1043,252 @@ class Monitor(socketserver.ThreadingTCPServer):
                 arc.refs -= 1
                 if arc.refs == 0:
                     arc.destroy()
+
+    # ---- online service upgrade ---------------------------------------
+    #
+    # A candidate runs as its own process from the operator's trusted
+    # directory.  It is connected to this service by a private Unix socket
+    # pair and must announce readiness within the 2-second decision budget.
+    # The old service then seals its state, freezes every other connection
+    # at a request boundary and hands each socket (with any partially
+    # received bytes) and the listening socket to the candidate.  Requests
+    # already accepted are answered by the old service before it exits; the
+    # replacement starts reading only the bytes not yet consumed.
+
+    def upgrade_enabled(self):
+        return self.upgrade_dir is not None
+
+    def upgrade(self, handler):
+        """Run one Z<name> attempt; returns the reply body."""
+        if not self.accept_lock.acquire(blocking=False):
+            return b'!busy'
+        try:
+            return self._upgrade(handler)
+        finally:
+            self.accept_lock.release()
+
+    def _upgrade(self, handler):
+        started = time.monotonic()
+        name = handler.upgrade_name
+        entry = self.upgrade_dir / name / 'monitor.py'
+        here, there = handover.Channel.pair()
+        environment = os.environ.copy()
+        environment['MONITOR_HANDOVER_FD'] = str(there.fileno())
+        environment['MONITOR_BASE'] = str(Path(__file__).resolve().parent)
+        environment['MONITOR_CANDIDATE'] = name
+        environment['MONITOR_PROFILE'] = str(self.profile)
+        try:
+            process = subprocess.Popen(
+                [sys.executable, '-B', str(entry),
+                 str(self.server_address[1])],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(there.fileno(),),
+                env=environment, cwd=str(entry.parent))
+        except (OSError, ValueError):
+            here.close()
+            there.close()
+            return b'!upgrade'
+        there.close()
+        channel = handover.Channel(here)
+        # Phase 1: readiness within the whole decision budget.
+        try:
+            here.settimeout(max(0.01, started + UPGRADE_DECISION - time.monotonic()))
+            body, fds = channel.recv()
+            if body != b'READY' or fds or time.monotonic() > started + UPGRADE_DECISION:
+                raise handover.ChannelError('candidate not ready')
+        except (OSError, handover.ChannelError) as exc:
+            self._discard(process, here)
+            return b'!upgrade'
+        # Phase 2: the candidate adopts the state, then every socket moves.
+        try:
+            here.settimeout(max(0.01, started + UPGRADE_DECISION - time.monotonic()))
+            channel.send(b'STATE')
+            channel.send(self._seal(handler))
+            if channel.recv()[0] != b'A':
+                raise handover.ChannelError('candidate refused state')
+            self.departing = True
+            handler.frozen = True
+            self._stop_accepting()
+            for other in self._others(handler):
+                other.frozen = True
+                other.reader.freeze()
+            # Wait for every foreign handler to reach its request boundary;
+            # accepted jobs keep running and answer on the same socket.
+            for other in self._others(handler):
+                if not other.settled.wait(FREEZE_WAIT):
+                    raise handover.ChannelError('request did not settle')
+            channel.send(b'TRANSFER')
+            # The Z connection itself and every other live connection travel
+            # with their unconsumed bytes; the replacement serves them next.
+            for other in self._others(handler) + [handler]:
+                if other.frozen_done.is_set() and other is handler:
+                    continue
+                channel.send(b'C' + other.conn_id + b'\0' + other.reader.tail(),
+                             [other.request.fileno()])
+            channel.send(b'LISTEN', [self.socket.fileno()])
+            channel.send(b'DONE')
+            if channel.recv()[0] != b'D':
+                raise handover.ChannelError('candidate never bound')
+        except (OSError, handover.ChannelError) as exc:
+            # The old service still owns every socket and connection.
+            self.departing = False
+            handler.frozen = False
+            for other in self._others(handler):
+                other.frozen = False
+                other.reader.frozen = False
+                other.settled.clear()
+            self._resume_accepting()
+            self._discard(process, here)
+            return b'!upgrade'
+        here.close()
+        return b'Z' + struct.pack('>I', process.pid)
+
+    def _others(self, handler):
+        with self.state_lock:
+            return [h for h in self.handlers.values() if h is not handler]
+
+    def _seal(self, handler):
+        return json.dumps(self._snapshot(handler)).encode()
+
+    def _snapshot(self, handler):
+        with self.state_lock:
+            others = [h for h in self.handlers.values() if h is not handler]
+            tokens = {h.conn_id for h in others}
+        imp = self.active_import
+        import_state = None
+        if imp is not None:
+            import_state = {
+                'owner': imp.owner_id if imp.owner_id in tokens else None,
+                'revision': imp.revision, 'percent': imp.percent,
+                'frames': imp.frames, 'directory': imp.directory,
+                'comp_path': imp.comp_path, 'comp_bytes': imp.comp_bytes}
+        archive = None
+        if self.archive is not None:
+            arc = self.archive
+            archive = {'directory': arc.directory, 'revision': arc.revision,
+                       'percent': arc.percent, 'frames': arc.frames,
+                       'clip_count': arc.clip_count}
+        return {
+            'profile': str(self.profile),
+            'replay_dir': None if self.replay_dir is None
+            else str(self.replay_dir),
+            'processor_dir': None if self.processors.directory is None
+            else str(self.processors.directory),
+            'delay_dir': None if self.delay_dir is None
+            else str(self.delay_dir),
+            'upgrade_dir': None if self.upgrade_dir is None
+            else str(self.upgrade_dir),
+            'spool': self.spool, 'import_seq': self.import_seq,
+            'active': list(self.active),
+            'processor': self.processors.export_state(),
+            'archive': archive, 'import': import_state,
+            'replay': None if self.replay_service is None
+            else self.replay_service.export_state(),
+            'replay_owner': self.replay_owner
+            if self.replay_owner in tokens else None,
+            'delay': None if self.delay_service is None
+            else self.delay_service.export_state(),
+        }
+
+    def _stop_accepting(self):
+        threading.Thread(target=self.shutdown, name='upgrade-stop',
+                         daemon=True).start()
+
+    def _resume_accepting(self):
+        # shutdown() has already been requested; start a fresh serving loop.
+        threading.Thread(target=self.serve_forever, args=(0.1,),
+                         name='upgrade-resume', daemon=True).start()
+
+    @staticmethod
+    def _discard(process, channel):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            channel.close()
+        except OSError:
+            pass
+
+    def job_started(self):
+        with self.jobs_lock:
+            self.jobs += 1
+
+    def job_finished(self):
+        with self.jobs_lock:
+            self.jobs = max(0, self.jobs - 1)
+
+    def request_departure(self):
+        """Call once the successful Z reply has been written."""
+        with getattr(self, '_departure_lock', threading.Lock()):
+            if getattr(self, '_departure_started', False):
+                return
+            self._departure_started = True
+        threading.Thread(target=self._depart, name='upgrade-depart',
+                         daemon=True).start()
+
+    def _depart(self):
+        # The Z connection itself is not a job; every other accepted request
+        # finishes and writes its reply before the process leaves.
+        deadline = time.monotonic() + DEPART_WAIT
+        while time.monotonic() < deadline:
+            with self.jobs_lock:
+                if self.jobs == 0:
+                    break
+            time.sleep(0.005)
+        with self.jobs_lock:
+            pass
+        time.sleep(0.02)
+        os._exit(0)
+
+    # ---- restoration in the replacement -------------------------------
+
+    def take_seed(self, fileno):
+        with self.state_lock:
+            return self.seeds.pop(fileno, None)
+
+    def adopt_inherited(self, inherited):
+        """Start an ordinary worker for each transferred connection."""
+        for conn_id, fileno, tail in inherited:
+            sock = socket.socket(fileno=fileno)
+            sock.settimeout(Listener.timeout)
+            with self.state_lock:
+                self.seeds[sock.fileno()] = (conn_id, tail)
+            self.slots.acquire()
+            threading.Thread(
+                target=self.process_request_thread, args=(sock, None),
+                name='inherited-conn', daemon=True).start()
+
+    def restore(self, state):
+        revision, percent, outcome = state['active']
+        self.active = (revision, percent, outcome)
+        self.spool = state['spool']
+        self.import_seq = state['import_seq']
+        self.replay_owner = state.get('replay_owner')
+        archive = state.get('archive')
+        if archive is not None:
+            self.archive = Archive(archive['directory'], archive['revision'],
+                                   archive['percent'], archive['frames'],
+                                   archive['clip_count'])
+        session = state.get('import')
+        if session is not None:
+            imp = ImportSession(None, session['revision'], session['percent'],
+                                session['frames'], session['directory'],
+                                session['comp_path'],
+                                owner_id=session['owner'])
+            imp.comp_bytes = session['comp_bytes']
+            self.active_import = imp
+            self.import_owner = session['owner']
+        if self.delay_service is not None:
+            self.delay_service.import_state(state.get('delay'))
+        if self.replay_service is not None:
+            self.replay_service.import_state(state.get('replay'))
+        self.processors.adopt(state.get('processor', 'builtin'))
 
     # ---- live capture / replay ---------------------------------------
 
@@ -1010,6 +1431,8 @@ class OrderedReplyWriter:
         self.next_seq = 0
         self.expected = 0
         self.finished = False
+        self.barrier_on = False
+        self.drained = threading.Event()
         self.pending = {}
         self.unwritten = 0
         self.thread = threading.Thread(
@@ -1024,6 +1447,22 @@ class OrderedReplyWriter:
         with self.cond:
             self.pending[seq] = body
             self.cond.notify_all()
+
+    def barrier(self, expected):
+        """Wait until every earlier dispatched reply has been written."""
+        with self.cond:
+            self.barrier_on = True
+            self.expected = expected
+            self.finished = True
+            self.cond.notify_all()
+        return self.drained.wait(UPGRADE_DECISION)
+
+    def reset_barrier(self):
+        """A failed upgrade leaves this connection and its writer usable."""
+        with self.cond:
+            self.barrier_on = False
+            self.finished = False
+            self.drained.clear()
 
     def busy(self):
         with self.cond:
@@ -1043,6 +1482,16 @@ class OrderedReplyWriter:
         while True:
             with self.cond:
                 while self.next_seq not in self.pending:
+                    if self.barrier_on:
+                        # A handover waits for every dispatched reply, not
+                        # just for the next sequence number: an earlier block
+                        # may still be mixing on its own thread.
+                        if self.unwritten == 0:
+                            self.drained.set()
+                        if self.finished and self.next_seq >= self.expected:
+                            return
+                        self.cond.wait(timeout=0.5)
+                        continue
                     if self.finished and self.next_seq >= self.expected:
                         return
                     self.cond.wait(timeout=1.0)
@@ -1058,6 +1507,8 @@ class OrderedReplyWriter:
                 return
             with self.cond:
                 self.unwritten -= 1
+                if self.barrier_on:
+                    self.cond.notify_all()
 
 
 def is_m_request(request):
@@ -1068,54 +1519,153 @@ def is_m_request(request):
 class Listener(socketserver.StreamRequestHandler):
     timeout = 3
 
+    def setup(self):
+        super().setup()
+        seed = self.server.take_seed(self.request.fileno())
+        if seed is None:
+            self.conn_id = os.urandom(8).hex().encode()
+            self.imported = False
+            self.reader = RequestReader()
+        else:
+            # A connection inherited through a handover: its owner identity
+            # and any bytes already consumed travel with it.
+            self.conn_id, tail = seed
+            self.imported = True
+            self.reader = RequestReader(queue=tail)
+        self.frozen = False
+        self.settled = threading.Event()
+        self.done = threading.Event()
+        self.upgrade_name = None
+        self.transferred = False
+        self.server.register_handler(self)
+
+    def finish(self):
+        try:
+            self.server.unregister_handler(self)
+            if not self.transferred:
+                self.server.connection_closed(self)
+        finally:
+            try:
+                super().finish()
+            except OSError:
+                pass
+            self.done.set()
+            self.settled.set()
+
     def handle(self):
         try:
-            self.serve_connection()
+            if self.imported:
+                self.serve_imported()
+            else:
+                self.serve_connection()
         finally:
-            self.server.connection_closed(self)
+            # The connection has reached a request boundary (or ended).
+            self.settled.set()
+
+    # ---- a connection inherited from the departing service ------------
+
+    def serve_imported(self):
+        self.server.rebind_connection(self, self.conn_id)
+        writer = OrderedReplyWriter(self.wfile)
+        count = 0
+        try:
+            while True:
+                request = self._read(writer)
+                if request is None:
+                    return
+                body = self._answer(writer, count, request)
+                if body is None:
+                    return
+                writer.submit(count, body)
+                count += 1
+                if body[:1] in (b'Z', b'!') or not is_m_request(request):
+                    # The inherited service already settled its earlier
+                    # jobs; every request here completes before the next read.
+                    pass
+        except (OSError, ValueError, Frozen):
+            return
+        finally:
+            writer.close(count)
+
+    # ---- an ordinary connection ---------------------------------------
 
     def serve_connection(self):
         writer = OrderedReplyWriter(self.wfile)
         count = 0
         try:
             while True:
-                try:
-                    request = receive(self.rfile)
-                except socket.timeout:
-                    # The 3 s idle policy still applies, but a connection with
-                    # pipelined work in flight must not be torn down while
-                    # its replies are pending.
-                    if writer.busy():
-                        continue
-                    raise
-                except (OSError, ValueError):
-                    return
+                request = self._read(writer)
                 if request is None:
                     return
-                # Acceptance point: freeze the active config generation and
-                # the processor selection for this complete request.
+                if request[:1] == b'Z' and self.server.upgrade_dir is not None:
+                    self.upgrade_name = request[1:].decode('ascii') \
+                        if UPGRADE_NAME_RE.fullmatch(request[1:]) else None
+                    body = self._upgrade(writer, count)
+                    try:
+                        self.wfile.write(packet(body))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    if body[:1] == b'Z':
+                        # The socket now belongs to the replacement; leave
+                        # only after the reply is on the wire.
+                        self.transferred = True
+                        with self.server._handed_lock:
+                            self.server._handed_sockets.add(id(self.request))
+                        self.server.request_departure()
+                        return
+                    # Failed upgrade: this connection keeps serving.
+                    writer.reset_barrier()
+                    count += 1
+                    continue
                 revision, percent, outcome = self.server.active
                 selection = self.server.processors.current_token()
                 job = Job(count, request, time.monotonic(), revision,
                           percent, outcome, selection)
                 writer.mark_dispatched()
+                self.server.job_started()
                 count += 1
                 if is_m_request(request):
-                    # Mixing may wait on an external processor; run it on its
-                    # own thread so later pipelined blocks are still accepted.
-                    thread = threading.Thread(
+                    threading.Thread(
                         target=self._run_m_job, args=(writer, job),
-                        name=f'tcp-m-{count}', daemon=True)
-                    thread.start()
+                        name=f'tcp-m-{count}', daemon=True).start()
                 else:
-                    # Control/stateful messages keep the historic per-connection
-                    # sequential semantics (import chunk ordering, etc.).
                     body = self._safe_process(job)
                     writer.submit(job.seq, body)
-        except (OSError, ValueError):
+                    self.server.job_finished()
+        except (OSError, ValueError, Frozen):
             pass
         finally:
             writer.close(count)
+
+    def _read(self, writer):
+        while True:
+            try:
+                return self.reader.read(self.request)
+            except socket.timeout:
+                if writer.busy() or self.reader.chunks:
+                    # Pipelined replies or a paused upload keep the
+                    # connection; the 3 s idle rule applies only to a quiet,
+                    # request-free connection.
+                    continue
+                raise
+
+    def _answer(self, writer, seq, request):
+        revision, percent, outcome = self.server.active
+        selection = self.server.processors.current_token()
+        job = Job(seq, request, time.monotonic(), revision, percent, outcome,
+                  selection)
+        return self._safe_process(job)
+
+    def _upgrade(self, writer, seq):
+        """Drain earlier replies, then hand over; returns the Z reply."""
+        if self.server.upgrade_dir is None:
+            return b'!state'
+        if self.upgrade_name is None:
+            return b'!name'
+        if not writer.barrier(seq):
+            return b'!upgrade'
+        return self.server.upgrade(self)
 
     def _safe_process(self, job):
         try:
@@ -1128,7 +1678,11 @@ class Listener(socketserver.StreamRequestHandler):
             return b'!error'
 
     def _run_m_job(self, writer, job):
-        writer.submit(job.seq, self._safe_process(job))
+        try:
+            body = self._safe_process(job)
+        finally:
+            self.server.job_finished()
+        writer.submit(job.seq, body)
 
     def process(self, job):
         request = job.request
@@ -1173,6 +1727,10 @@ class Listener(socketserver.StreamRequestHandler):
             return self.server.handle_delay_o(request)
         if command == b'T':
             return self.server.handle_delay_t(request)
+        if command == b'Z' and request[1:]:
+            # Z<name> is only meaningful with --upgrade-dir; a bare Z keeps
+            # the historic unknown-request reply.
+            return b'!state'
         return b'!unknown monitor request'
 
     def handle_m(self, job):
@@ -1231,19 +1789,85 @@ def main():
                         help='directory holding <name>.sock external mix processors')
     parser.add_argument('--delay-dir', type=Path,
                         help='enable durable delayed broadcast in this directory')
+    parser.add_argument('--upgrade-dir', type=Path,
+                        help='directory holding trusted <name>/monitor.py candidates')
     args = parser.parse_args()
+    if os.environ.get('MONITOR_HANDOVER_FD') is not None:
+        # Started by a running service as a replacement candidate.
+        candidate_main()
+        return
     with Monitor(args.profile, args.replay_dir, args.processor_dir,
-                 args.delay_dir) as server:
-        signal.signal(signal.SIGHUP, lambda *_: server.reload())
-
-        def _terminate(_signum, _frame):
-            # shutdown() must run off the serve_forever thread; the handler
-            # only wakes the loop so the context manager can spool-clean.
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _terminate)
+                 args.delay_dir, args.upgrade_dir) as server:
+        _install_signals(server)
         print(server.server_address[1], flush=True)
         server.serve_forever(poll_interval=0.1)
+
+
+def _install_signals(server):
+    signal.signal(signal.SIGHUP, lambda *_: server.reload())
+
+    def _terminate(_signum, _frame):
+        # shutdown() must run off the serve_forever thread; the handler
+        # only wakes the loop so the context manager can spool-clean.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _terminate)
+
+
+def candidate_main():
+    """Serve in a departing process's place after an online upgrade."""
+    channel = handover.Channel(socket.socket(
+        socket.AF_UNIX, socket.SOCK_SEQPACKET,
+        fileno=int(os.environ['MONITOR_HANDOVER_FD'])))
+    channel.send(b'READY')
+    if channel.recv()[0] != b'STATE':
+        os._exit(2)
+    state = json.loads(channel.recv()[0])
+    headers = {'profile', 'replay_dir', 'processor_dir', 'delay_dir',
+               'upgrade_dir', 'spool', 'import_seq', 'active', 'processor',
+               'archive', 'import', 'replay', 'replay_owner', 'delay'}
+    if set(state) != headers:
+        os._exit(2)
+    # State validated: tell the old service it may freeze and transfer.  If
+    # this process dies now the old service keeps serving every socket.
+    channel.send(b'A')
+    if channel.recv()[0] != b'TRANSFER':
+        os._exit(2)
+    listener = None
+    inherited = []
+    while True:
+        body, fds = channel.recv()
+        if body == b'DONE':
+            break
+        if body == b'LISTEN':
+            if len(fds) != 1 or listener is not None:
+                os._exit(2)
+            listener = socket.socket(fileno=fds[0])
+            continue
+        if listener is None or len(fds) != 1 or not body.startswith(b'C\0'):
+            os._exit(2)
+        conn_id, tail = body[1:].split(b'\0', 1)
+        inherited.append((conn_id, fds[0], tail))
+    if listener is None:
+        os._exit(2)
+    # Every inherited job is started before the old process is told to exit;
+    # the sockets are ours from now on and the old process only finishes
+    # the requests it had already accepted.
+    server = Monitor(
+        Path(state['profile']), _path(state['replay_dir']),
+        _path(state['processor_dir']), _path(state['delay_dir']),
+        _path(state['upgrade_dir']), wrap=listener)
+    server.restore(state)
+    _install_signals(server)
+    server.adopt_inherited(inherited)
+    channel.send(b'D')
+    # Keep this channel open: it is the departing process's only confirmation
+    # that the replacement is bound, and it closes when that process exits.
+    server.serve_forever(poll_interval=0.1)
+
+
+def _path(value):
+    return None if value is None else Path(value)
 
 
 if __name__ == '__main__':

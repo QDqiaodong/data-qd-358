@@ -331,7 +331,59 @@ class DelayService:
                     + struct.pack('>I', revision)
                     + bytes([1 if muted else 0]) + body)
 
-    # -------- mute instructions ---------------------------------------
+    # -------- online upgrade state ------------------------------------
+
+    def export_state(self):
+        """Carry every retained (unacknowledged) slot and the boundaries.
+
+        The header always holds the durable watermark, acknowledgement and
+        instruction set; blocks above the acknowledgement boundary are only
+        in ring slots, so their content travels as a snapshot.
+        """
+        with self.lock:
+            slots = []
+            for block in range(self.acked, self.received):
+                record = self.store.read_slot(block)
+                if record is None:
+                    continue
+                revision, state, digest, pcm = record
+                slots.append([block, revision, state, digest.hex(),
+                              pcm.hex()])
+            return {'watermark': self.watermark, 'acked': self.acked,
+                    'received': self.received,
+                    'instructions': [list(entry) for entry in self.instructions],
+                    'slots': slots}
+
+    def import_state(self, state):
+        """Adopt carried slots and boundaries in the new service."""
+        if not state:
+            return
+        with self.lock:
+            slots = [(int(block), int(revision), int(state_bits),
+                      bytes.fromhex(digest), bytes.fromhex(pcm))
+                     for block, revision, state_bits, digest, pcm
+                     in state.get('slots', [])]
+            for block, revision, state_bits, digest, pcm in slots:
+                self.store.write_slot(block, revision, state_bits, digest, pcm,
+                                      sync=False)
+            if slots:
+                self.store.sync()
+            instructions = [tuple(entry) for entry in
+                            state.get('instructions', self.instructions)]
+            watermark = state.get('watermark', self.watermark)
+            acked = state.get('acked', self.acked)
+            if watermark > self.watermark or instructions != self.instructions \
+                    or acked != self.acked:
+                sequence = (self.store.sequence + 1) & 0xffffffff
+                self.store.write_header(sequence, watermark, acked,
+                                        instructions)
+                self.store.sequence = sequence
+            self.watermark = watermark
+            self.acked = acked
+            self.instructions = instructions
+            self.received = max(self.received,
+                                int(state.get('received', self.received)))
+
 
     def schedule_mute(self, instruction_id, start, end):
         with self.lock:

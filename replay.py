@@ -283,3 +283,43 @@ class ReplayService:
         with self.lock:
             if self.active is not None and self.active.owner is owner:
                 self.active = None
+
+    # ---- online upgrade state -----------------------------------------
+
+    def export_state(self):
+        """Snapshot of the live replay cursor and its pinned blocks."""
+        with self.lock:
+            session = self.active
+            if session is None:
+                return None
+            pins = []
+            for block, record in sorted(session.pins.items()):
+                if record is None:
+                    pins.append([block, None])
+                else:
+                    pins.append([block, [record[0], record[1].hex()]])
+            return {'start': session.start, 'end': session.end,
+                    'cursor': session.cursor, 'pins': pins}
+
+    def import_state(self, state):
+        """Adopt a carried cursor; its owner is rebound to the connection."""
+        if not state:
+            return
+        with self.lock:
+            session = ReplaySession(None, state['start'], state['end'])
+            session.cursor = state['cursor']
+            for block, record in state['pins']:
+                if record is None:
+                    session.pins[block] = None
+                else:
+                    session.pins[block] = (record[0], bytes.fromhex(record[1]))
+            self.active = session
+
+    def rebind(self, owner):
+        """Bind a carried cursor to the connection that carried it."""
+        with self.lock:
+            session = self.active
+            if session is None:
+                return False
+            session.owner = owner
+            return True
