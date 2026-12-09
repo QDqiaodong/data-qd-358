@@ -60,13 +60,15 @@ def reload_until(proc, client, condition):
     raise TimeoutError('monitor failed to report the expected reload')
 
 
-def launch(profile, replay_dir=None, processor_dir=None):
+def launch(profile, replay_dir=None, processor_dir=None, delay_dir=None):
     command = [sys.executable, '-B', str(Path(__file__).with_name('monitor.py')),
                str(profile)]
     if replay_dir is not None:
         command += ['--replay-dir', str(replay_dir)]
     if processor_dir is not None:
         command += ['--processor-dir', str(processor_dir)]
+    if delay_dir is not None:
+        command += ['--delay-dir', str(delay_dir)]
     return subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
 
 

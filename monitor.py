@@ -30,6 +30,16 @@ Live capture/replay (enabled by --replay-dir DIR, all integers >I):
   R                    read the next sealed block; reply R + block, revision,
                        one-byte present marker, then 256 little-endian <hh> frames
 
+Delayed broadcast (enabled by --delay-dir DIR, all integers >I):
+  A<block><flag><PCM>  record one 256-frame input block; reply A + revision
+  V<block>             audition the original mix; reply V + revision + stereo
+  X<id><start><end>    mute the unreleased range; reply X
+  Y<id>                withdraw a mute instruction; reply Y
+  L<watermark>         release blocks below the boundary; reply L + it
+  O<block>             read a released unacknowledged block; reply O + block,
+                       revision, mute marker, stereo (muted is all zero)
+  T<acked>             acknowledge released blocks below the boundary; T + it
+
 Archive data is a concatenation of 1..1024 gzip members.  The decompressed
 byte stream is 7 bytes per frame: one speech marker (0/1) followed by the
 three little-endian int16 samples used by M (left, right, voice).  Import
@@ -55,6 +65,7 @@ from threading import BoundedSemaphore
 
 import processor
 import replay
+import delay
 
 MAX_FRAMES = 256
 FRAME = struct.Struct('<hhh')  # left, right, mono voice
@@ -700,7 +711,8 @@ class Monitor(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, profile, replay_dir=None, processor_dir=None):
+    def __init__(self, profile, replay_dir=None, processor_dir=None,
+                 delay_dir=None):
         self.profile = profile
         self.active = (0, 100, 'initializing')
         self.slots = BoundedSemaphore(16)
@@ -714,6 +726,8 @@ class Monitor(socketserver.ThreadingTCPServer):
         self.import_seq = 0
         self.replay_dir = replay_dir
         self.replay_service = replay.ReplayService(replay_dir) if replay_dir else None
+        self.delay_dir = delay_dir
+        self.delay_service = delay.DelayService(delay_dir) if delay_dir else None
         self.processors = processor.ProcessorManager(processor_dir)
         super().__init__(('127.0.0.1', 0), Listener)
 
@@ -722,6 +736,8 @@ class Monitor(socketserver.ThreadingTCPServer):
             self.processors.close()
             if self.replay_service is not None:
                 self.replay_service.close()
+            if self.delay_service is not None:
+                self.delay_service.close()
             shutil.rmtree(self.spool, ignore_errors=True)
         finally:
             super().server_close()
@@ -889,6 +905,77 @@ class Monitor(socketserver.ThreadingTCPServer):
             return b'!range'
         start, count = struct.unpack('>II', request[1:9])
         return service.open(handler, start, count)
+
+    # ---- delayed broadcast -------------------------------------------
+
+    def handle_a(self, job, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 6 + delay.INPUT_SIZE:
+            return b'!range'
+        block, = struct.unpack('>I', request[1:5])
+        flag = request[5]
+        if flag not in (0, 1):
+            return b'!range'
+        revision, percent, outcome = job.revision, job.percent, job.outcome
+        if outcome != 'accepted':
+            return b'!state'
+        return service.write(block, flag, request[6:], revision, percent)
+
+    def handle_v(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        block, = struct.unpack('>I', request[1:5])
+        return service.audition(block)
+
+    def handle_x(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 13:
+            return b'!range'
+        instruction, start, end = struct.unpack('>III', request[1:13])
+        return service.schedule_mute(instruction, start, end)
+
+    def handle_delay_y(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        instruction, = struct.unpack('>I', request[1:5])
+        return service.withdraw_mute(instruction)
+
+    def handle_delay_l(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        watermark, = struct.unpack('>I', request[1:5])
+        return service.release(watermark)
+
+    def handle_delay_o(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        block, = struct.unpack('>I', request[1:5])
+        return service.released(block)
+
+    def handle_delay_t(self, request):
+        service = self.delay_service
+        if service is None:
+            return b'!state'
+        if len(request) != 5:
+            return b'!range'
+        acked, = struct.unpack('>I', request[1:5])
+        return service.acknowledge(acked)
 
 
 class Job:
@@ -1072,6 +1159,20 @@ class Listener(socketserver.StreamRequestHandler):
             return self.server.handle_h(self, request)
         if command == b'R':
             return self.handle_r(request)
+        if command == b'A':
+            return self.server.handle_a(job, request)
+        if command == b'V':
+            return self.server.handle_v(request)
+        if command == b'X':
+            return self.server.handle_x(request)
+        if command == b'Y':
+            return self.server.handle_delay_y(request)
+        if command == b'L':
+            return self.server.handle_delay_l(request)
+        if command == b'O':
+            return self.server.handle_delay_o(request)
+        if command == b'T':
+            return self.server.handle_delay_t(request)
         return b'!unknown monitor request'
 
     def handle_m(self, job):
@@ -1128,8 +1229,11 @@ def main():
                         help='enable durable live capture/replay in this directory')
     parser.add_argument('--processor-dir', type=Path,
                         help='directory holding <name>.sock external mix processors')
+    parser.add_argument('--delay-dir', type=Path,
+                        help='enable durable delayed broadcast in this directory')
     args = parser.parse_args()
-    with Monitor(args.profile, args.replay_dir, args.processor_dir) as server:
+    with Monitor(args.profile, args.replay_dir, args.processor_dir,
+                 args.delay_dir) as server:
         signal.signal(signal.SIGHUP, lambda *_: server.reload())
 
         def _terminate(_signum, _frame):
